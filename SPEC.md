@@ -781,6 +781,25 @@ resolving so the gateway has an offset before the first put.
   frontend must create a new publisher.
 - Browsers throttle timers in background tabs (to ≥1 s), so pick `heartbeatMisses / heartbeatHz` well above 1 s.
 
+## Debug log
+
+For a link that misbehaves in the field (controls dropping while video plays on), one switch records both sides into one
+JSON-lines file: `ServerBuilder::debug_log(path)` or the `ZENOH_GATEWAY_DEBUG_LOG` env var (a file, or a directory to
+make one in; rotated to `<file>.1` at `debug_log_max_bytes`, default 256 MB). Every second: each connection's `sample`
+(its address and whether it's on a local network, round trip, heartbeats a second and since the last, bandwidth, every
+channel's stats and per-second rates) and a `host` line (Wi-Fi signal, noise and rate, interface bytes/drops a second,
+UDP buffer errors, load); plus `event` lines (answered, connection state, gone). A page that sees `debugLog` in the
+features records its side too (`ConnectOptions.debug`; also on with `?zenohDebug` in the page's URL or localStorage
+`zenoh-gateway.debug` = "1", page-only then, `client.debugLog.download()`): its state, round trips, the ICE pair and
+its consent checks, each channel's rate and send backlog, video frames, freezes and losses, visibility and network,
+with `t` on the gateway's clock so both sides sort together. `flag` lines mark what shouldn't happen, once when it
+starts and `cleared` when it ends: `local_lag` (a round trip over `DebugThresholds::local_rtt_ms`, default 150, on a
+local network), `queue_over_target`, `heartbeat_late` (a gap of two periods), `heartbeat_missed`, `deadman_fired`,
+`lease_lost`, `connection_lost`, `gateway_stalled` / `page_stalled` (a 1 s timer a whole second late), `weak_wifi`
+(under `weak_wifi_dbm`, default -67), `send_backlog` (a page's control or heartbeat sends piling up), `channel_closed`,
+`video_freeze`, `lost`, `gateway_tripped` / `gateway_closed` / `gateway_leaseLost`. `bin/debug_report <file>`
+prints each connection's round trips and every flag with both sides' samples just before it.
+
 ## Wire format
 
 - Signaling: `POST /offer` with the browser's SDP offer (non-trickle), returns the answer (401 with a reason when the authorize hook refuses); or the zenoh queryables of "Signalling over zenoh".
@@ -790,7 +809,7 @@ resolving so the gateway has an offset before the first put.
 - Each subscribe/publisher is its own data channel. Its label is JSON: `{"type":"sub"|"pub", "key":..., "id":n, "opts":{...}}`.
   The heartbeat channel is `{"type":"heartbeat", "opts":{"hz":..., "misses":...}}`.
 - One extra channel labeled `control` carries JSON request/response (`get`, `listTopics`, `stats`, `ping`,
-  `encodings`, `renegotiate`, `setDeadman`, `clearDeadman`, `lease {group, keys?, maxSeconds?}`,
+  `encodings`, `renegotiate`, `setDeadman`, `clearDeadman`, `debugLog {entries}`, `lease {group, keys?, maxSeconds?}`,
   `releaseLease {group}`, `expireLease {group}`, `setLinkBandwidth {bytesPerSec}` (the link's known speed in place of
   the estimate; null: back to the estimate), `resumeLink {linkId}` (the page's own id for its link, 1-128 bytes, kept
   across connections: a connection back within `ServerBuilder::link_memory`, default 10 min, of one that closed under the
@@ -809,6 +828,8 @@ resolving so the gateway has an offset before the first put.
   ahead of the payload; bit4: the message (before decompression) starts with `u16 len |` that many bytes of its
   sample's header, `f64 stamp (s) | u16 frameIdLen | frameId utf8 | i32 sec | u32 nanosec | u8 flags (bit0: seq set) | u32 seq`.
 - `encodings` replies `{encodings: [{name, output}], features: ["metadata"]}` (no `features` before 0.5.32).
+  `features` lists `debugLog` while the gateway records (see "Debug log"); the page then sends `debugLog {entries}`, its
+  own records, which the gateway writes to its file with `src: "page"` and the connection's `peer`.
 - All chunks of one message have the same size, at most 64 KiB (bulk streams use smaller ones, see
   "Bandwidth allocation").
 - Browser → gateway put: `f64 sentAtMs (browser clock) | payload`, little endian.

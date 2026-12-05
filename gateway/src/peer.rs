@@ -100,6 +100,8 @@ pub struct ConnectConfig {
     /// servers minted per connection, after the static ones
     pub ice_servers_fn: Option<ice::IceHook>,
     pub udp_ports: Option<RangeInclusive<u16>>,
+    /// the debug recorder, when on (`ServerBuilder::debug_log`)
+    pub debug_log: Option<Arc<crate::debug_log::DebugLog>>,
 }
 
 /// The frontend-level side of allocation, reported in stats as `bandwidth`.
@@ -246,6 +248,8 @@ struct PeerState {
     api: api::ApiState,
     /// events from those (queries, liveliness, matching), forwarded to the control channel
     api_events: api::Events,
+    /// the debug recorder, when on
+    debug: Option<Arc<crate::debug_log::DebugLog>>,
 }
 
 /// PeerStates alive: a browser connection's state must go when the connection does.
@@ -318,6 +322,7 @@ impl PeerState {
             gone_signal: tokio::sync::watch::Sender::new(false),
             ever_connected: AtomicBool::new(false),
             disconnects: AtomicU64::new(0),
+            debug: gateway.connect_config.debug_log.clone(),
         };
         (state, api_events_receiver)
     }
@@ -612,6 +617,10 @@ impl PeerState {
     /// Publishes every armed deadman once (REAL_TIME, blocking, reliable) and trips its stream.
     async fn fire_deadmen(&self, reason: &str) {
         let armed: Vec<(u64, Deadman)> = self.deadmen.lock().drain().collect();
+        if let Some(debug) = self.debug.as_ref().filter(|_| !armed.is_empty()) {
+            let keys: Vec<&str> = armed.iter().map(|(_, deadman)| deadman.key.as_str()).collect();
+            debug.flag(Some(self.peer_id), "deadman_fired", json!({"reason": reason, "keys": keys}));
+        }
         for (pub_id, deadman) in armed {
             if let Some(blocked) = self.leases.blocker(self.peer_id, &deadman.key) {
                 warn!("peer {}: deadman on {:?} not fired: {blocked}", self.peer_id, deadman.key);
@@ -644,6 +653,9 @@ impl PeerState {
 
     async fn lease_lost(&self, group: &str, reason: &str) {
         info!("peer {}: lease {group:?} lost ({reason})", self.peer_id);
+        if let Some(debug) = &self.debug {
+            debug.flag(Some(self.peer_id), "lease_lost", json!({"group": group, "reason": reason}));
+        }
         self.send_event(json!({"event": "leaseLost", "group": group, "reason": reason})).await;
     }
 }
@@ -893,6 +905,10 @@ impl Gateway {
         pending.armed = false;
         self.peers.lock().insert(peer_id, PeerEntry { connection, state });
         info!("peer {peer_id}: answered");
+        if let Some(debug) = watched.debug.clone() {
+            debug.event(Some(peer_id), "answered", json!({"subject": watched.grant.subject}));
+            tokio::spawn(run_debug_sampler(Arc::downgrade(&watched), debug));
+        }
         // failed or closed while gathering: drop_peer ran before the peer was in `peers` and did nothing
         if matches!(*watched.connection_state.lock(), Some(RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed)) {
             self.drop_peer(peer_id, "disconnected");
@@ -918,6 +934,10 @@ impl Gateway {
         self.leases.release_all(peer_id);
         if let Some(entry) = self.peers.lock().remove(&peer_id) {
             info!("peer {peer_id}: gone ({reason})");
+            if let Some(debug) = &entry.state.debug {
+                debug.event(Some(peer_id), "gone", json!({"reason": reason}));
+                debug.forget(peer_id);
+            }
             // kept for the page reconnecting (a page that never measured its link leaves nothing)
             let link_id = entry.state.link_id.lock().take();
             if let (Some(link_id), Some(seed)) = (link_id, entry.state.link.lock().seed()) {
@@ -1037,6 +1057,15 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         debug!("peer {}: {state}", self.peer_id);
         if let Some(peer) = self.state.upgrade() {
+            if let Some(debug) = &peer.debug {
+                let detail = json!({"state": state.to_string()});
+                match state {
+                    RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed => {
+                        debug.flag(Some(self.peer_id), "connection_lost", detail)
+                    }
+                    _ => debug.event(Some(self.peer_id), "connection_state", detail),
+                }
+            }
             *peer.connection_state.lock() = Some(state);
             if state == RTCPeerConnectionState::Connected {
                 peer.ever_connected.store(true, Ordering::Relaxed);
@@ -1475,6 +1504,11 @@ async fn run_heartbeat(dc: Arc<dyn DataChannel>, opts: HeartbeatOpts, state: Arc
             event = dc.poll() => match event {
                 Some(DataChannelEvent::OnMessage(message)) => {
                     let t1 = now_unix_ms();
+                    // a gap of two periods: at least one beat was lost or held up on the way
+                    let gap = last_beat.elapsed();
+                    if let Some(debug) = state.debug.as_ref().filter(|_| gap.as_secs_f64() > 2.0 / opts.hz) {
+                        debug.flag(Some(state.peer_id), "heartbeat_late", json!({"gapMs": gap.as_secs_f64() * 1000.0, "periodMs": 1000.0 / opts.hz}));
+                    }
                     last_beat = tokio::time::Instant::now();
                     *state.last_beat.lock() = Instant::now();
                     fired_since_last_beat = false;
@@ -1492,6 +1526,9 @@ async fn run_heartbeat(dc: Arc<dyn DataChannel>, opts: HeartbeatOpts, state: Arc
                 fired_since_last_beat = true;
                 state.heartbeat.lock().deadlines_missed += 1;
                 warn!("peer {}: heartbeat missed for {deadline:?}", state.peer_id);
+                if let Some(debug) = &state.debug {
+                    debug.flag(Some(state.peer_id), "heartbeat_missed", json!({"deadlineMs": deadline.as_secs_f64() * 1000.0}));
+                }
                 state.fire_deadmen("heartbeat").await;
                 // a lease with a timeoutMs of its own outlasts the connection's deadline (see watch_lease_timeout)
                 for group in state.leases.release_on_heartbeat_deadline(state.peer_id) {
@@ -1536,6 +1573,8 @@ struct ControlRequest {
     bytes_per_sec: Option<f64>,
     /// resumeLink: the id the page keeps for its link across connections
     link_id: Option<String>,
+    /// debugLog: the page's records, written to the gateway's debug log
+    entries: Option<Vec<Value>>,
 }
 
 /// The browser's address on the connection ICE picked, or `None` before it picked one.
@@ -1635,11 +1674,27 @@ async fn run_control(dc: Arc<dyn DataChannel>, state: Arc<PeerState>) {
                 )
             }
             "setDeadman" => set_deadman(&state, &request).await,
+            "debugLog" => match (&state.debug, request.entries) {
+                (Some(debug), Some(entries)) => {
+                    for mut entry in entries {
+                        if let Some(fields) = entry.as_object_mut() {
+                            fields.insert("src".into(), json!("page"));
+                            fields.insert("peer".into(), json!(state.peer_id));
+                        }
+                        debug.write(entry);
+                    }
+                    ok(&request.id, json!({}))
+                }
+                (Some(_), None) => fail(&request.id, "debugLog needs entries"),
+                (None, _) => fail(&request.id, "the gateway's debug log is off"),
+            },
             "encodings" => {
                 let encodings: Vec<Value> =
                     state.codecs.list().map(|(name, output)| json!({"name": name, "output": output.as_str()})).collect();
                 // features: what a page may use beyond 0.5.31 (the subscribe option `metadata`)
-                ok(&request.id, json!({"encodings": encodings, "features": ["metadata"]}))
+                // debugLog: the gateway is recording (ServerBuilder::debug_log), so the page records its side too
+                let features: &[&str] = if state.debug.is_some() { &["metadata", "debugLog"] } else { &["metadata"] };
+                ok(&request.id, json!({"encodings": encodings, "features": features}))
             }
             "lease" => {
                 let response = take_lease(&state, &request);
@@ -1970,6 +2025,79 @@ async fn handle_list_topics(
             ok(&request.id, json!({"topics": topics}))
         }
         Err(error) => fail(&request.id, error),
+    }
+}
+
+/// Counters the debug sampler turns into per-second rates (subscriptions' and publishers' stats).
+const DEBUG_RATE_COUNTERS: &[&str] = &[
+    "received",
+    "sent",
+    "bytesSent",
+    "framesSent",
+    "put",
+    "putErrors",
+    "droppedQueue",
+    "droppedAge",
+    "droppedSendError",
+    "droppedStale",
+    "abandonedPartial",
+    "rejectedTripped",
+    "rejectedLeased",
+    "malformed",
+];
+
+/// Writes the connection's state to the debug log every `SAMPLE_INTERVAL` until it goes: its address, round trip,
+/// heartbeats, bandwidth and every channel's rates; flags lag on a local network and data over the latency target.
+async fn run_debug_sampler(state: Weak<PeerState>, debug: Arc<crate::debug_log::DebugLog>) {
+    let mut rates = crate::debug_log::Rates::default();
+    let mut ticker = tokio::time::interval(crate::debug_log::SAMPLE_INTERVAL);
+    loop {
+        ticker.tick().await;
+        let Some(state) = state.upgrade().filter(|state| !state.gone.load(Ordering::Relaxed)) else { break };
+        let remote = remote_address(&state).await;
+        let local = remote.as_deref().map(|remote| crate::debug_log::is_local_network(remote) || on_this_machine(remote));
+        let rtt_ms = *state.rtt_ms.lock();
+        let heartbeat = state.heartbeat.lock().clone();
+        let beats_per_sec = rates.per_sec("heartbeat/beats".into(), heartbeat.beats as f64);
+        let bandwidth = json!(state.bandwidth.lock().clone());
+        let mut live = std::collections::HashSet::from(["heartbeat/beats".to_owned()]);
+        let channels: Vec<Value> = collect_stats(&state)
+            .into_iter()
+            .map(|mut channel| {
+                let id = channel["id"].clone();
+                let mut channel_rates = serde_json::Map::new();
+                for counter in DEBUG_RATE_COUNTERS {
+                    if let Some(value) = channel["stats"][*counter].as_f64() {
+                        let name = format!("{id}/{counter}");
+                        live.insert(name.clone());
+                        channel_rates.insert(format!("{counter}PerSec"), json!(rates.per_sec(name, value)));
+                    }
+                }
+                channel["rates"] = Value::Object(channel_rates);
+                channel
+            })
+            .collect();
+        rates.retain(&live);
+        let peer = Some(state.peer_id);
+        if let (Some(true), Some(rtt)) = (local, rtt_ms) {
+            debug.condition(peer, "local_lag", rtt > debug.thresholds.local_rtt_ms, json!({"rttMs": rtt, "remote": remote}));
+        }
+        // data took longer than the gateway's own latency target to be acked: it queued somewhere on the way
+        if let (Some(typical), Some(target)) = (bandwidth["typicalRttMs"].as_f64(), bandwidth["latencyTargetMs"].as_f64()) {
+            debug.condition(peer, "queue_over_target", typical > target, json!({"typicalRttMs": typical, "latencyTargetMs": target}));
+        }
+        debug.write(json!({
+            "kind": "sample",
+            "peer": peer,
+            "remote": remote,
+            "localNetwork": local,
+            "connectionState": state.connection_state.lock().map(|connection| connection.to_string()),
+            "rttMs": rtt_ms,
+            "clockOffsetMs": *state.clock_offset_ms.lock(),
+            "heartbeat": {"beatsPerSec": beats_per_sec, "sinceLastBeatMs": state.last_beat.lock().elapsed().as_secs_f64() * 1000.0, "missed": heartbeat.deadlines_missed},
+            "bandwidth": bandwidth,
+            "channels": channels,
+        }));
     }
 }
 

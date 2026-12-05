@@ -88,7 +88,13 @@ pub struct ServerBuilder {
     zenoh_signalling: Option<String>,
     topic_memory: Duration,
     tls: Option<TlsSource>,
+    debug_log: Option<PathBuf>,
+    debug_log_max_bytes: u64,
+    debug_thresholds: crate::DebugThresholds,
 }
+
+/// What [`ServerBuilder::debug_log_max_bytes`] defaults to.
+pub const DEFAULT_DEBUG_LOG_MAX_BYTES: u64 = 256 << 20;
 
 /// Where [`ServerBuilder::tls_pem`] / [`ServerBuilder::tls_files`] get the certificate chain and private key.
 enum TlsSource {
@@ -125,6 +131,9 @@ impl Default for ServerBuilder {
             zenoh_signalling: None,
             tls: None,
             topic_memory: Duration::from_secs(300),
+            debug_log: None,
+            debug_log_max_bytes: DEFAULT_DEBUG_LOG_MAX_BYTES,
+            debug_thresholds: crate::DebugThresholds::default(),
         }
     }
 }
@@ -390,8 +399,40 @@ impl ServerBuilder {
         self
     }
 
+    /// Records every connection for debugging to `path` (a file, or a directory to make one in) as JSON lines: each
+    /// connection's address, round trip, heartbeats, bandwidth and channel rates every second, its events, the host's
+    /// Wi-Fi and network counters, the pages' own records (a page sees `debugLog` in the features and sends its side),
+    /// and `flag` lines for what shouldn't happen. Default: off, unless the `ZENOH_GATEWAY_DEBUG_LOG` env var names a path.
+    pub fn debug_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.debug_log = Some(path.into());
+        self
+    }
+
+    /// The debug log's size before it rotates to `<file>.1` (at most twice this on disk). Default 256 MB, about a
+    /// day of one connection.
+    pub fn debug_log_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.debug_log_max_bytes = max_bytes;
+        self
+    }
+
+    /// What the debug log flags (default [`crate::DebugThresholds::default`]).
+    pub fn debug_thresholds(mut self, thresholds: crate::DebugThresholds) -> Self {
+        self.debug_thresholds = thresholds;
+        self
+    }
+
     /// Validates the options, registers the encodings and opens the zenoh session (unless one was given).
-    pub async fn build(self) -> Result<Server> {
+    pub async fn build(mut self) -> Result<Server> {
+        let debug_log =
+            self.debug_log.take().or_else(|| std::env::var_os(crate::DEBUG_LOG_ENV).filter(|path| !path.is_empty()).map(PathBuf::from));
+        if let Some(path) = debug_log {
+            let log = crate::debug_log::DebugLog::open(&path, self.debug_log_max_bytes, self.debug_thresholds)
+                .with_context(|| format!("opening the debug log at {}", path.display()))?;
+            let log = Arc::new(log);
+            crate::debug_log::spawn_host_sampler(Arc::downgrade(&log));
+            log.event(None, "started", serde_json::json!({"version": env!("CARGO_PKG_VERSION")}));
+            self.connect_config.debug_log = Some(log);
+        }
         if let Some(cap) = self.max_bandwidth_bytes_per_sec {
             ensure!(cap.is_finite() && cap > 0.0, "max bandwidth must be a positive number of bytes/s, got {cap}");
         }
@@ -551,6 +592,11 @@ impl Server {
     /// A counter bumped whenever a subscription opens or closes and a lease is taken or ends.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.inner.gateway.leases.changes.subscribe()
+    }
+
+    /// The debug log's file, while recording ([`ServerBuilder::debug_log`]).
+    pub fn debug_log_path(&self) -> Option<&std::path::Path> {
+        self.inner.gateway.connect_config.debug_log.as_deref().map(crate::debug_log::DebugLog::path)
     }
 
     /// Ends `group`'s lease as a force-expiry would, telling its holder `reason`; false when nobody holds it.

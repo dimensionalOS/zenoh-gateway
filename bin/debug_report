@@ -1,0 +1,78 @@
+#!/usr/bin/env -S deno run --allow-read
+// Summarizes a debug log (ServerBuilder::debug_log / ZENOH_GATEWAY_DEBUG_LOG, or a page's download()): each
+// connection's span and round trips, then every flag in time order with both sides' samples around it.
+//
+//   bin/debug_report <log.jsonl> [--context-seconds 3]
+import { Command } from "jsr:@cliffy/command@1.0.0-rc.7"
+
+type Line = Record<string, any>
+
+const { options, args } = await new Command()
+    .name("debug_report")
+    .arguments("<log:string>")
+    .option("--context-seconds <seconds:number>", "Samples shown before each flag.", { default: 3 })
+    .parse(Deno.args)
+
+const lines: Line[] = (await Deno.readTextFile(args[0])).split("\n").filter(Boolean).flatMap((text) => {
+    try {
+        return [JSON.parse(text)]
+    } catch {
+        return []
+    }
+}).sort((a, b) => a.t - b.t)
+if (lines.length === 0) {
+    console.log("empty log")
+    Deno.exit(0)
+}
+const start = lines[0].t
+const clock = (t: number) => `${new Date(t).toISOString().slice(11, 23)} (+${((t - start) / 1000).toFixed(1)}s)`
+const round = (value: unknown) => typeof value === "number" ? Math.round(value) : "-"
+const quantile = (values: number[], q: number) => values.length ? [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(q * values.length))] : NaN
+
+console.log(`${lines.length} lines, ${clock(start)} to ${clock(lines.at(-1)!.t)}`)
+const peers = [...new Set(lines.map((line) => line.peer).filter((peer) => peer != null))]
+for (const peer of peers) {
+    const samples = lines.filter((line) => line.peer === peer && line.src === "gateway" && line.kind === "sample")
+    const rtts = samples.map((line) => line.rttMs).filter((rtt) => typeof rtt === "number")
+    const gone = lines.find((line) => line.peer === peer && line.name === "gone")
+    const located = samples.find((line) => line.remote)
+    console.log(
+        `peer ${peer}: ${located?.remote ?? "?"}${located?.localNetwork ? " (local network)" : ""}, ${samples.length} s sampled` +
+            `, rtt p50 ${round(quantile(rtts, 0.5))} p95 ${round(quantile(rtts, 0.95))} max ${round(Math.max(...rtts))} ms` +
+            (gone ? `, gone (${gone.detail?.reason}) at ${clock(gone.t)}` : ""),
+    )
+}
+
+/** One sample as a short line: round trips, heartbeats, and the busiest channels' rates. */
+function describe(line: Line): string {
+    if (line.kind === "host") {
+        const wifi = line.wifi ?? {}
+        return `host: wifi ${wifi.signalDbm ?? "?"} dBm tx ${wifi.txRateMbps ?? "?"} Mbps, load ${line.load1 ?? "?"}, udp ${JSON.stringify(line.udpErrors ?? {})}`
+    }
+    if (line.src === "page") {
+        const transport = line.transport ?? {}
+        const channels = (line.channels ?? []).map((channel: Line) => `${channel.key} ${round(channel.messagesPerSec)}/s${channel.bufferedAmount ? ` buf ${channel.bufferedAmount}` : ""}`)
+        return `page: ${line.state} ${line.visibility}, rtt ${round(line.rttMs)} pair ${round(transport.pairRttMs)} ms, consent ${round(transport.consentResponsesPerSec)}/${round(transport.consentRequestsPerSec)}, ${channels.join(", ")}`
+    }
+    const channels = (line.channels ?? []).map((channel: Line) => {
+        const rates = channel.rates ?? {}
+        return `${channel.key} ${round(rates.receivedPerSec)}->${round(rates.sentPerSec ?? rates.putPerSec)}/s`
+    })
+    return `gateway: ${line.connectionState}, rtt ${round(line.rttMs)} ms, beats ${round(line.heartbeat?.beatsPerSec)}/s (last ${round(line.heartbeat?.sinceLastBeatMs)} ms ago), queue rtt ${round(line.bandwidth?.typicalRttMs)} ms, ${channels.join(", ")}`
+}
+
+const flags = lines.filter((line) => line.kind === "flag" || line.kind === "cleared")
+console.log(`\n${flags.filter((line) => line.kind === "flag").length} flags`)
+for (const flag of flags) {
+    console.log(`\n${clock(flag.t)} ${flag.kind === "flag" ? "FLAG" : "cleared"} ${flag.src} peer ${flag.peer ?? "-"} ${flag.name} ${JSON.stringify(flag.detail ?? {})}`)
+    if (flag.kind !== "flag") {
+        continue
+    }
+    const around = lines.filter((line) =>
+        (line.kind === "sample" || line.kind === "host" || line.kind === "event") && (line.peer === flag.peer || line.peer == null) &&
+        line.t >= flag.t - options.contextSeconds * 1000 && line.t <= flag.t + 1000
+    )
+    for (const line of around) {
+        console.log(`    ${clock(line.t)} ${line.kind === "event" ? `${line.src} event ${line.name} ${JSON.stringify(line.detail ?? {})}` : describe(line)}`)
+    }
+}

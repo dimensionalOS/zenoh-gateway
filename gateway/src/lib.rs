@@ -46,6 +46,7 @@ mod auth;
 mod catalog;
 #[cfg(feature = "client")]
 pub mod client;
+mod debug_log;
 mod encoding;
 pub mod fields;
 mod frame;
@@ -61,6 +62,7 @@ mod server;
 mod subscription;
 
 pub use auth::{Acl, AclMessage, AclRule, Flow, Grant, OnRefused, Permission};
+pub use debug_log::{DEBUG_LOG_ENV, DebugThresholds};
 /// The built-in AV1 encoder (feature `av1`), beside [`H264Encoder`], for an encoding that supplies its own.
 #[cfg(feature = "av1")]
 pub use encoding::Av1Encoder;

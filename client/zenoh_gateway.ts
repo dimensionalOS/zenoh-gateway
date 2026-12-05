@@ -279,6 +279,14 @@ export interface ConnectOptions {
     heartbeatHz?: number
     heartbeatMisses?: number
     clock?: () => number
+    /** records what this page sees each second (round trips, ICE, channels, video, timer stalls) and flags what shouldn't
+     *  happen (`client.debugLog`). Default: on when the gateway records (its features list `debugLog`; the page's
+     *  records then go into the gateway's file), or when the page's URL has `zenohDebug` or localStorage has
+     *  `zenoh-gateway.debug` = "1"; false: never */
+    debug?: boolean
+    /** a round trip (ms) past which a gateway on a local network is flagged (default 150: ITU-T G.114's one-way bound
+     *  for interactive use; a local network's whole round trip should be far under it) */
+    debugLocalRttMs?: number
 }
 
 export interface KeyStats {
@@ -1507,7 +1515,7 @@ export class Lease {
     }
 }
 
-type ResolvedConnectOptions = Required<Omit<ConnectOptions, "clock" | "iceServers" | "iceTransportPolicy" | "token" | "linkBandwidthBytesPerSec" | "linkId">> & Pick<ConnectOptions, "clock" | "iceServers" | "iceTransportPolicy" | "token" | "linkBandwidthBytesPerSec" | "linkId">
+type ResolvedConnectOptions = Required<Omit<ConnectOptions, "clock" | "iceServers" | "iceTransportPolicy" | "token" | "linkBandwidthBytesPerSec" | "linkId" | "debug">> & Pick<ConnectOptions, "clock" | "iceServers" | "iceTransportPolicy" | "token" | "linkBandwidthBytesPerSec" | "linkId" | "debug">
 
 export class ZenohGateway {
     state: ConnectionState = "connecting"
@@ -1564,7 +1572,7 @@ export class ZenohGateway {
 
     constructor(url: string, options: ConnectOptions = {}) {
         this.url = url.replace(/\/+$/, "")
-        this.options = { reconnect: true, freshAfterMs: 2000, statsIntervalMs: 1000, heartbeatHz: 0, heartbeatMisses: 3, ...options }
+        this.options = { reconnect: true, freshAfterMs: 2000, statsIntervalMs: 1000, heartbeatHz: 0, heartbeatMisses: 3, debugLocalRttMs: 150, ...options }
         this.#linkBandwidth = this.options.linkBandwidthBytesPerSec
         this.now = this.options.clock ?? (() => performance.timeOrigin + performance.now())
         if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -1573,6 +1581,17 @@ export class ZenohGateway {
             document.addEventListener("freeze", this.#onAway)
             document.addEventListener("resume", this.#onBack)
         }
+        if (this.options.debug === true || (this.options.debug === undefined && debugAskedByPage())) {
+            this.debugLog = new DebugRecorder(this)
+        }
+    }
+
+    /** the debug recorder, while recording (`ConnectOptions.debug`) */
+    debugLog: DebugRecorder | null = null
+
+    /** What the debug recorder samples: this connection's parts (internal). */
+    _debugView(): DebugView {
+        return { peer: this.#peer, control: this.#control, heartbeat: this.#heartbeat, endpoints: [...this.#endpoints] }
     }
 
     /** the timer that starts a fresh connection once one stays "disconnected" `freshAfterMs` */
@@ -1582,6 +1601,7 @@ export class ZenohGateway {
     #awayAt: number | null = null
 
     #onAway = (): void => {
+        this.debugLog?.event("page_away", { visibility: typeof document === "undefined" ? null : document.visibilityState })
         this.#awayAt ??= performance.now()
     }
 
@@ -1594,6 +1614,7 @@ export class ZenohGateway {
         }
         const awayFor = this.#awayAt === null ? 0 : performance.now() - this.#awayAt
         this.#awayAt = null
+        this.debugLog?.event("page_back", { awayForMs: awayFor })
         if (!this.options.reconnect || this.#closed) {
             return
         }
@@ -1644,6 +1665,7 @@ export class ZenohGateway {
     /** Drops the connection and opens a new one now: its subscriptions and declarations come back fresh. A reconnect
      *  waiting out its retry delay tries again now. */
     #startFresh(): void {
+        this.debugLog?.event("start_fresh", { state: this.state })
         clearTimeout(this.#freshTimer)
         const generation = this.#generation
         if (this.state !== "lost") {
@@ -1670,6 +1692,7 @@ export class ZenohGateway {
             return
         }
         this.state = state
+        this.debugLog?.event("state", { state })
         for (const listener of this.#stateListeners) {
             try {
                 listener(state)
@@ -1811,12 +1834,21 @@ export class ZenohGateway {
         this.#peer = peer
         this.#control = control
         control.onmessage = (event: MessageEvent) => this.#onControlMessage(String(event.data))
-        control.onclose = () => this.#onLost(generation)
+        control.onclose = () => {
+            this.debugLog?.event("control_closed", { generation })
+            this.#onLost(generation)
+        }
+        peer.oniceconnectionstatechange = () => this.debugLog?.event("ice_state", { state: peer.iceConnectionState, generation })
         peer.onconnectionstatechange = () => {
             if (generation !== this.#generation) {
                 return
             }
             const connectionState = peer.connectionState
+            if (connectionState === "disconnected" || connectionState === "failed") {
+                this.debugLog?.flag("connection_lost", { state: connectionState })
+            } else {
+                this.debugLog?.event("connection_state", { state: connectionState })
+            }
             if (connectionState === "failed" || connectionState === "closed") {
                 this.#onLost(generation)
             } else if (connectionState === "disconnected") {
@@ -1856,6 +1888,10 @@ export class ZenohGateway {
             const listed = await this._request({ op: "encodings" }, pingTimeoutMs)
             this.encodings = Object.freeze(listed.encodings as EncodingInfo[])
             this.features = Object.freeze((listed.features ?? []) as string[])
+            // the gateway is recording: this page records its side into the same file
+            if (this.features.includes("debugLog") && this.options.debug !== false) {
+                this.debugLog ??= new DebugRecorder(this)
+            }
             const linkId = this.options.linkId === undefined ? keptLinkId() : this.options.linkId
             if (linkId) {
                 // (a gateway before 0.5.38 has no resumeLink: it measures the link from its first guess, as ever)
@@ -1940,6 +1976,7 @@ export class ZenohGateway {
         if (generation !== this.#generation || (this.state === "lost" && !again)) {
             return
         }
+        this.debugLog?.flag("lost", { generation, delayMs })
         clearTimeout(this.#freshTimer)
         this.#abandonConnected(new Error("connection lost"))
         this.#setState("lost")
@@ -1994,6 +2031,9 @@ export class ZenohGateway {
             return
         }
         if (response.event !== undefined) {
+            if (response.event === "tripped" || response.event === "closed" || response.event === "leaseLost" || response.event === "rejected") {
+                this.debugLog?.flag(`gateway_${response.event}`, { ...response })
+            }
             const endpoint = this.#endpointsById.get(Number(response.id))
             if (response.event === "tripped" && endpoint instanceof Publisher) {
                 endpoint._trip(String(response.reason))
@@ -2359,12 +2399,264 @@ export class ZenohGateway {
         if (this.#heartbeatTimer) {
             clearInterval(this.#heartbeatTimer)
         }
+        this.debugLog?.stop()
         for (const endpoint of [...this.#endpoints]) {
             endpoint.close()
         }
         this.#generation++
         this.#peer?.close()
         this.#setState("lost")
+    }
+}
+
+// ── Debug recorder (ConnectOptions.debug) ─────────────────────────────
+
+/** What the debug recorder samples each second. */
+interface DebugView {
+    peer: RTCPeerConnection | null
+    control: RTCDataChannel | null
+    heartbeat: RTCDataChannel | null
+    endpoints: (Subscription | Publisher)[]
+}
+
+/** One debug record: `t` on the gateway's clock when known (so it sorts in with the gateway's own lines), `tPage` on this page's. */
+export interface DebugEntry {
+    t: number
+    tPage: number
+    clockSynced: boolean
+    kind: "sample" | "event" | "flag" | "cleared"
+    name?: string
+    [field: string]: unknown
+}
+
+/** Whether this page asked to record: `?zenohDebug` in its URL, or localStorage `zenoh-gateway.debug` = "1". */
+function debugAskedByPage(): boolean {
+    try {
+        return new URLSearchParams(globalThis.location?.search ?? "").has("zenohDebug") || globalThis.localStorage?.getItem("zenoh-gateway.debug") === "1"
+    } catch {
+        return false
+    }
+}
+
+/** How often the recorder samples. */
+const debugIntervalMs = 1000
+/** How long the recorder keeps its records for `download()` (a busy page writes ~2-4 KB a second). */
+const debugKeepMs = 10 * 60_000
+
+/** Whether `address` is on a local network: private, loopback, link-local, or an mDNS name. */
+function isLocalAddress(address: string | undefined): boolean {
+    if (!address) {
+        return false
+    }
+    return /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(address) || /^(::1$|f[cd]|fe[89ab])/i.test(address) || address.endsWith(".local")
+}
+
+/**
+ * Records what this page sees each second (its connection's round trips and ICE pair, every channel's rates and send
+ * backlog, video freezes and drops, the page's own timer stalls, visibility and network) and the events between, and
+ * flags what shouldn't happen. With a recording gateway, the records also go into the gateway's debug log.
+ */
+export class DebugRecorder {
+    /** the records of the last 10 minutes */
+    readonly entries: DebugEntry[] = []
+    /** records not yet sent to the gateway */
+    #unsent: DebugEntry[] = []
+    #sending = false
+    #timer: ReturnType<typeof setInterval>
+    #lastTick = performance.now()
+    /** counters from the previous sample, for rates */
+    #previous = new Map<string, number>()
+    /** conditions flagged and not yet cleared */
+    #raised = new Set<string>()
+
+    constructor(readonly client: ZenohGateway) {
+        this.#timer = setInterval(() => this.#sample().catch((error) => this.event("sample_failed", { error: String(error) })), debugIntervalMs)
+        for (const name of ["online", "offline"]) {
+            globalThis.addEventListener?.(name, this.#onNetwork)
+        }
+        this.event("started", { userAgent: globalThis.navigator?.userAgent, url: globalThis.location?.href })
+    }
+
+    #onNetwork = (event: Event): void => {
+        this.flag(`browser_${event.type}`, {})
+    }
+
+    stop(): void {
+        clearInterval(this.#timer)
+        for (const name of ["online", "offline"]) {
+            globalThis.removeEventListener?.(name, this.#onNetwork)
+        }
+        this.#send()
+    }
+
+    /** The flags recorded so far. */
+    get flags(): DebugEntry[] {
+        return this.entries.filter((entry) => entry.kind === "flag")
+    }
+
+    #record(kind: DebugEntry["kind"], name: string | undefined, fields: Record<string, unknown>): void {
+        const tPage = this.client.now()
+        const offset = this.client.clockOffsetMs
+        const entry: DebugEntry = { ...fields, t: offset === null ? tPage : tPage + offset, tPage, clockSynced: offset !== null, kind, ...(name === undefined ? {} : { name }) }
+        this.entries.push(entry)
+        while (this.entries.length > 0 && this.entries[0].tPage < tPage - debugKeepMs) {
+            this.entries.shift()
+        }
+        this.#unsent.push(entry)
+        // (a gateway that never takes them: only the latest are kept to send)
+        if (this.#unsent.length > this.entries.length) {
+            this.#unsent.splice(0, this.#unsent.length - this.entries.length)
+        }
+    }
+
+    event(name: string, detail: Record<string, unknown>): void {
+        this.#record("event", name, { detail })
+    }
+
+    flag(name: string, detail: Record<string, unknown>): void {
+        console.warn(`zenoh-gateway debug: ${name}`, detail)
+        this.#record("flag", name, { detail })
+    }
+
+    /** A condition that holds for a while: flagged when it starts, `cleared` when it ends. */
+    condition(name: string, holds: boolean, detail: Record<string, unknown>): void {
+        if (holds && !this.#raised.has(name)) {
+            this.#raised.add(name)
+            this.flag(name, detail)
+        } else if (!holds && this.#raised.delete(name)) {
+            this.#record("cleared", name, { detail })
+        }
+    }
+
+    /** `value`'s change per second since the last sample (null the first time). */
+    #rate(name: string, value: number | undefined, seconds: number): number | null {
+        if (value === undefined || !Number.isFinite(value)) {
+            return null
+        }
+        const before = this.#previous.get(name)
+        this.#previous.set(name, value)
+        return before === undefined || seconds <= 0 ? null : (value - before) / seconds
+    }
+
+    /** Saves the records as a JSON-lines file (a browser download). */
+    download(filename = `zenoh-gateway-page-debug-${new Date().toISOString().replaceAll(":", "-")}.jsonl`): void {
+        const blob = new Blob(this.entries.map((entry) => JSON.stringify(entry) + "\n"), { type: "application/x-ndjson" })
+        const link = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: filename })
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(link.href), 10_000)
+    }
+
+    async #sample(): Promise<void> {
+        const now = performance.now()
+        const seconds = (now - this.#lastTick) / 1000
+        // a whole interval late: the page's main thread was busy (or throttled), and so were its sends, cmd_vel included
+        const lateMs = now - this.#lastTick - debugIntervalMs
+        this.#lastTick = now
+        this.condition("page_stalled", lateMs > debugIntervalMs, { lateMs, visibility: globalThis.document?.visibilityState })
+        const { peer, control, heartbeat, endpoints } = this.client._debugView()
+        const channels = endpoints.map((endpoint) => {
+            const channel = endpoint.channel
+            const name = `${endpoint instanceof Publisher ? "pub" : "sub"} ${endpoint.key} #${endpoint.id}`
+            const count = endpoint instanceof Publisher ? endpoint.sent : endpoint.received
+            // a channel the page didn't close, closed under a live connection: that stream stopped
+            this.condition(`channel_closed ${name}`, !endpoint.closed && channel?.readyState === "closed" && this.client.state === "connected", { key: endpoint.key })
+            return {
+                key: endpoint.key,
+                id: endpoint.id,
+                type: endpoint instanceof Publisher ? "pub" : "sub",
+                readyState: channel?.readyState ?? null,
+                bufferedAmount: channel?.bufferedAmount ?? null,
+                messagesPerSec: this.#rate(`${name}/count`, count, seconds),
+                droppedPerSec: this.#rate(`${name}/dropped`, endpoint.dropped, seconds),
+                tripped: endpoint instanceof Publisher ? endpoint.tripped : undefined,
+            }
+        })
+        // sends piling up in the browser on an urgent channel: the link (or SCTP's window) isn't taking them
+        for (const [label, channel] of [["control", control], ["heartbeat", heartbeat]] as const) {
+            const buffered = channel?.bufferedAmount ?? 0
+            const before = this.#previous.get(`${label}/buffered`) ?? 0
+            this.#previous.set(`${label}/buffered`, buffered)
+            this.condition(`send_backlog ${label}`, buffered > 0 && buffered >= before, { bufferedAmount: buffered })
+        }
+        const transport = peer ? await this.#peerStats(peer, seconds) : null
+        const rttMs = this.client.rttMs
+        if (transport?.localNetwork) {
+            const pairRttMs = typeof transport.pairRttMs === "number" ? transport.pairRttMs : null
+            const worst = Math.max(rttMs ?? 0, pairRttMs ?? 0)
+            this.condition("local_lag", worst > this.client.options.debugLocalRttMs, { rttMs, pairRttMs, remote: transport.remote })
+        }
+        const connection = (globalThis.navigator as { connection?: Record<string, unknown> } | undefined)?.connection
+        this.#record("sample", undefined, {
+            state: this.client.state,
+            rttMs,
+            clockOffsetMs: this.client.clockOffsetMs,
+            visibility: globalThis.document?.visibilityState ?? null,
+            onLine: globalThis.navigator?.onLine ?? null,
+            network: connection ? { type: connection.type, effectiveType: connection.effectiveType, rttMs: connection.rtt, downlinkMbps: connection.downlink } : null,
+            control: control ? { readyState: control.readyState, bufferedAmount: control.bufferedAmount } : null,
+            heartbeat: heartbeat ? { readyState: heartbeat.readyState, bufferedAmount: heartbeat.bufferedAmount } : null,
+            transport,
+            channels,
+        })
+        this.#send()
+    }
+
+    /** The ICE pair in use, and the video tracks' frames, freezes and losses (from getStats). */
+    async #peerStats(peer: RTCPeerConnection, seconds: number): Promise<Record<string, unknown>> {
+        const report = await peer.getStats()
+        const byId = new Map<string, Record<string, unknown>>()
+        report.forEach((stat: Record<string, unknown>) => byId.set(String(stat.id), stat))
+        const transport = [...byId.values()].find((stat) => stat.type === "transport")
+        const pair = byId.get(String(transport?.selectedCandidatePairId)) ?? [...byId.values()].find((stat) => stat.type === "candidate-pair" && stat.nominated === true && stat.state === "succeeded")
+        const local = pair ? byId.get(String(pair.localCandidateId)) : undefined
+        const remote = pair ? byId.get(String(pair.remoteCandidateId)) : undefined
+        const remoteAddress = String(remote?.address ?? remote?.ip ?? "")
+        const video = [...byId.values()].filter((stat) => stat.type === "inbound-rtp" && stat.kind === "video").map((stat) => {
+            const name = `video ${stat.mid ?? stat.ssrc}`
+            const freezes = this.#rate(`${name}/freezes`, Number(stat.freezeCount ?? NaN), seconds)
+            if (freezes !== null && freezes > 0) {
+                this.flag("video_freeze", { mid: stat.mid, freezeCount: stat.freezeCount, totalFreezesDuration: stat.totalFreezesDuration })
+            }
+            return {
+                mid: stat.mid,
+                framesPerSecond: stat.framesPerSecond ?? null,
+                frameSize: stat.frameWidth ? `${stat.frameWidth}x${stat.frameHeight}` : null,
+                framesDroppedPerSec: this.#rate(`${name}/dropped`, Number(stat.framesDropped ?? NaN), seconds),
+                packetsLostPerSec: this.#rate(`${name}/lost`, Number(stat.packetsLost ?? NaN), seconds),
+                nacksPerSec: this.#rate(`${name}/nacks`, Number(stat.nackCount ?? NaN), seconds),
+                keyframeRequestsPerSec: this.#rate(`${name}/plis`, Number(stat.pliCount ?? NaN), seconds),
+                jitterMs: typeof stat.jitter === "number" ? stat.jitter * 1000 : null,
+                jitterBufferDelayMs: Number(stat.jitterBufferEmittedCount) > 0 ? Number(stat.jitterBufferDelay) / Number(stat.jitterBufferEmittedCount) * 1000 : null,
+            }
+        })
+        return {
+            remote: remoteAddress || null,
+            localNetwork: remote?.candidateType === "host" || isLocalAddress(remoteAddress),
+            localCandidate: local ? { type: local.candidateType, protocol: local.protocol, networkType: local.networkType ?? null, address: local.address ?? null } : null,
+            remoteCandidate: remote ? { type: remote.candidateType, protocol: remote.protocol } : null,
+            pairRttMs: typeof pair?.currentRoundTripTime === "number" ? pair.currentRoundTripTime * 1000 : null,
+            availableOutgoingKbps: typeof pair?.availableOutgoingBitrate === "number" ? pair.availableOutgoingBitrate / 1000 : null,
+            receivedBytesPerSec: this.#rate("pair/bytesReceived", Number(pair?.bytesReceived ?? NaN), seconds),
+            sentBytesPerSec: this.#rate("pair/bytesSent", Number(pair?.bytesSent ?? NaN), seconds),
+            // ICE consent checks: requests the gateway stopped answering mean the path is gone, whatever the channels say
+            consentRequestsPerSec: this.#rate("pair/requests", Number(pair?.requestsSent ?? NaN), seconds),
+            consentResponsesPerSec: this.#rate("pair/responses", Number(pair?.responsesReceived ?? NaN), seconds),
+            video,
+        }
+    }
+
+    /** Sends what's unsent to a recording gateway (one request at a time; kept for the next try on failure). */
+    #send(): void {
+        if (this.#sending || this.#unsent.length === 0 || !this.client.features.includes("debugLog") || this.client.state !== "connected") {
+            return
+        }
+        const entries = this.#unsent.splice(0)
+        this.#sending = true
+        this.client._request({ op: "debugLog", entries }, pingTimeoutMs).catch(() => {
+            this.#unsent.unshift(...entries)
+        }).finally(() => {
+            this.#sending = false
+        })
     }
 }
 
