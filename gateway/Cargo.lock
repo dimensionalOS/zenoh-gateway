@@ -5077,7 +5077,7 @@ dependencies = [
 
 [[package]]
 name = "zenoh-gateway"
-version = "0.5.41"
+version = "0.5.42"
 dependencies = [
  "anyhow",
  "async-trait",

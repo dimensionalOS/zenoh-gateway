@@ -1,5 +1,5 @@
 #!/usr/bin/env -S deno run --allow-all --unstable-net
-// The debug recorder records both sides into one file: with ZENOH_GATEWAY_DEBUG_LOG set, the gateway writes each
+// The debug recorder records both sides into one file: with ServerBuilder::debug_log set, the gateway writes each
 // connection's samples (channel rates, round trip, heartbeats), the host's, and its events, and the page (seeing
 // `debugLog` in the features) sends its own samples into the same file. A paused heartbeat must be flagged on the
 // gateway (heartbeat_missed, deadman_fired) and the page (gateway_tripped). Loopback, examples/degrade_server, real Chrome.
@@ -22,8 +22,8 @@ if (build.code !== 0) {
 const logFile = `${scratch}/debug.jsonl`
 const targetDir = Deno.env.get("CARGO_TARGET_DIR") ?? `${root}gateway/target`
 const server = new Deno.Command(`${targetDir}/release/examples/degrade_server`, {
-    args: [scratch],
-    env: { CAMS: "1", CAM_SIZE: "320x240", CLOUD_BYTES: "1200", MAP_BYTES: "0", ZENOH_GATEWAY_DEBUG_LOG: logFile },
+    args: [scratch, logFile],
+    env: { CAMS: "1", CAM_SIZE: "320x240", CLOUD_BYTES: "1200", MAP_BYTES: "0" },
     stdout: "piped",
     stderr: "inherit",
 }).spawn()

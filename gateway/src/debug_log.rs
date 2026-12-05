@@ -13,9 +13,6 @@ use std::time::Duration;
 
 use crate::subscription::now_unix_ms;
 
-/// The env var that turns the recorder on when the host didn't: a file path, or a directory to make one in.
-pub const DEBUG_LOG_ENV: &str = "ZENOH_GATEWAY_DEBUG_LOG";
-
 /// How often connections and the host are sampled.
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 

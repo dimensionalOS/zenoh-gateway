@@ -1,5 +1,5 @@
 #!/usr/bin/env -S deno run --allow-read
-// Summarizes a debug log (ServerBuilder::debug_log / ZENOH_GATEWAY_DEBUG_LOG, or a page's download()): each
+// Summarizes a debug log (ServerBuilder::debug_log, or a page's download()): each
 // connection's span and round trips, then every flag in time order with both sides' samples around it.
 //
 //   bin/debug_report <log.jsonl> [--context-seconds 3]

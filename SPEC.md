@@ -784,7 +784,7 @@ resolving so the gateway has an offset before the first put.
 ## Debug log
 
 For a link that misbehaves in the field (controls dropping while video plays on), one switch records both sides into one
-JSON-lines file: `ServerBuilder::debug_log(path)` or the `ZENOH_GATEWAY_DEBUG_LOG` env var (a file, or a directory to
+JSON-lines file: `ServerBuilder::debug_log(path)` (a file, or a directory to
 make one in; rotated to `<file>.1` at `debug_log_max_bytes`, default 256 MB). Every second: each connection's `sample`
 (its address and whether it's on a local network, round trip, heartbeats a second and since the last, bandwidth, every
 channel's stats and per-second rates) and a `host` line (Wi-Fi signal, noise and rate, interface bytes/drops a second,

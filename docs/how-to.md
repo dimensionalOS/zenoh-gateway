@@ -152,7 +152,7 @@ Needed for deadmen and leases. The first `DimApp` / `getZenoh` call's options wi
 
 ## How do I record a connection that misbehaves?
 
-Start the gateway with `ZENOH_GATEWAY_DEBUG_LOG=/tmp` (or `ServerBuilder::debug_log`): it records every connection and
+Build the gateway with `ServerBuilder::debug_log("/tmp")`: it records every connection and
 the host each second, every page connected to it records its own side into the same file, and `flag` lines mark lag on a
 local network, late heartbeats, fired deadmen and stalls. Then `bin/debug_report /tmp/zenoh-gateway-debug-*.jsonl`.
 For one page only: open it with `?zenohDebug` and save `client.debugLog.download()` (SPEC "Debug log").

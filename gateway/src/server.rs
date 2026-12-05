@@ -402,7 +402,7 @@ impl ServerBuilder {
     /// Records every connection for debugging to `path` (a file, or a directory to make one in) as JSON lines: each
     /// connection's address, round trip, heartbeats, bandwidth and channel rates every second, its events, the host's
     /// Wi-Fi and network counters, the pages' own records (a page sees `debugLog` in the features and sends its side),
-    /// and `flag` lines for what shouldn't happen. Default: off, unless the `ZENOH_GATEWAY_DEBUG_LOG` env var names a path.
+    /// and `flag` lines for what shouldn't happen. Default: off.
     pub fn debug_log(mut self, path: impl Into<PathBuf>) -> Self {
         self.debug_log = Some(path.into());
         self
@@ -423,9 +423,7 @@ impl ServerBuilder {
 
     /// Validates the options, registers the encodings and opens the zenoh session (unless one was given).
     pub async fn build(mut self) -> Result<Server> {
-        let debug_log =
-            self.debug_log.take().or_else(|| std::env::var_os(crate::DEBUG_LOG_ENV).filter(|path| !path.is_empty()).map(PathBuf::from));
-        if let Some(path) = debug_log {
+        if let Some(path) = self.debug_log.take() {
             let log = crate::debug_log::DebugLog::open(&path, self.debug_log_max_bytes, self.debug_thresholds)
                 .with_context(|| format!("opening the debug log at {}", path.display()))?;
             let log = Arc::new(log);

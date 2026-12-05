@@ -126,17 +126,19 @@ fn cam() -> Result<Cam> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let serve_dir = std::env::args().nth(1).unwrap_or_else(|| ".".into());
+    // an optional second argument records a debug log there
+    let debug_log = std::env::args().nth(2);
     let mut config = zenoh::Config::default();
     config.insert_json5("scouting/multicast/enabled", "false").map_err(anyhow::Error::msg)?;
     config.insert_json5("listen/endpoints", "[]").map_err(anyhow::Error::msg)?;
     // samples carry a zenoh timestamp, as a timestamping publisher's do (video latency is measured from it)
     config.insert_json5("timestamping/enabled", "true").map_err(anyhow::Error::msg)?;
     let session = zenoh::open(config).await.map_err(anyhow::Error::msg)?;
-    let running = Server::builder()
-        .session(session.clone())
-        .serve_dir(serve_dir)
-        .encoding(cam()?)
-        .encoding(Cloud)
+    let mut builder = Server::builder().session(session.clone()).serve_dir(serve_dir).encoding(cam()?).encoding(Cloud);
+    if let Some(path) = debug_log {
+        builder = builder.debug_log(path);
+    }
+    let running = builder
         .build()
         .await?
         .bind(format!("127.0.0.1:{}", std::env::var("PORT").unwrap_or_else(|_| "0".into())))
