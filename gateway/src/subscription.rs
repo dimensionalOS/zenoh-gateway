@@ -63,6 +63,8 @@ pub struct SubStats {
     pub dropped_queue: u64,
     pub dropped_age: u64,
     pub dropped_send_error: u64,
+    /// samples taken in by an aggregator (`ServerBuilder::aggregate`) without a message of their own
+    pub aggregated: u64,
     /// video: times the send loop held off encoding because written frames still waited in the RTP pacer
     pub pacer_waits: u64,
     /// video on a stateful encoding: pictures decoded to keep the stream's reference chain whole and then not encoded,
@@ -147,6 +149,9 @@ pub struct Pending {
     pub seq: u32,
     arrived: Instant,
     priority: u8,
+    /// stands for what the key's aggregator holds: its message is made when it is taken (the payload is the latest
+    /// sample's, for sizing until then)
+    aggregated: bool,
 }
 
 #[derive(Default)]
@@ -166,6 +171,20 @@ struct KeyQueue {
     last_arrival: Option<Instant>,
     /// when a consumer last took a sample of this key, so a drop can say how long the loop had been away
     last_taken: Option<Instant>,
+    /// `ServerBuilder::aggregate`'s aggregator for this key and the most often the key may send, if one applies
+    aggregator: Option<(Box<dyn crate::Aggregator>, f64)>,
+}
+
+impl KeyQueue {
+    /// What the key sends a second when nothing holds it back: its source rate, or its aggregate's `max_hz` if lower.
+    fn sendable_hz(&self) -> f64 {
+        self.aggregator.as_ref().map_or(self.rate_hz, |(_, max_hz)| self.rate_hz.min(*max_hz))
+    }
+
+    /// The least time between two sends its aggregate allows.
+    fn aggregate_interval(&self) -> Option<Duration> {
+        self.aggregator.as_ref().map(|(_, max_hz)| crate::secs(1.0 / max_hz))
+    }
 }
 
 /// How often a key may send.
@@ -208,6 +227,33 @@ impl SubStats {
         self.queued -= 1;
         self.queued_bytes -= item.payload.len();
     }
+}
+
+/// Hands `newer` to the key's aggregator, if it has one. Returns whether the sample now waits as part of the
+/// aggregate: folded into the placeholder already waiting (which takes its times and numbers), or queued as the new
+/// placeholder (`aggregated`). False sends it as published (no aggregator, a delete, or the aggregator refused it).
+fn aggregate(queue: &mut KeyQueue, newer: &mut Pending, key: &str) -> Option<bool> {
+    let (aggregator, _) = queue.aggregator.as_mut()?;
+    if newer.kind != SampleKind::Put {
+        return None;
+    }
+    if let Err(error) = aggregator.add(&newer.payload.to_bytes()) {
+        log::warn!("{key}: sent as published, the aggregator refused it: {error:#}");
+        return None;
+    }
+    let Some(waiting) = queue.items.back_mut().filter(|waiting| waiting.aggregated) else {
+        newer.aggregated = true;
+        return Some(false);
+    };
+    waiting.payload = newer.payload.clone();
+    waiting.encoding = newer.encoding.clone();
+    waiting.attachment = newer.attachment.clone();
+    waiting.timestamp_ms = newer.timestamp_ms;
+    waiting.received_ms = newer.received_ms;
+    waiting.seq = newer.seq;
+    waiting.key_seq = newer.key_seq;
+    waiting.priority = waiting.priority.min(newer.priority);
+    Some(true)
 }
 
 fn ewma(previous: f64, sample: f64) -> f64 {
@@ -494,7 +540,7 @@ impl SubShared {
         // bypass both: a camera granted nothing woke at full size and put seconds of queue on a slow link) nor a stream
         // granted nothing
         let lift = probing && !self.on_track();
-        match self.allocated_key_hz(queue.rate_hz, allocation).filter(|hz| !(lift && *hz > 0.0)) {
+        let spacing = match self.allocated_key_hz(queue.sendable_hz(), allocation).filter(|hz| !(lift && *hz > 0.0)) {
             Some(hz) if hz <= 0.0 => Spacing::Never,
             Some(hz) => Spacing::Every(crate::secs(1.0 / hz).max(self.tuning().min_interval.unwrap_or_default())),
             // a stream decoder has to see **every** sample, so its key is not spaced at all: `maxHz` limits what is
@@ -504,6 +550,11 @@ impl SubShared {
             // gap in the reference chain and the pictures until the publisher's next keyframe — ~1 s per lost sample
             None if self.stream_decoded.load(Ordering::Relaxed) => Spacing::Any,
             None => self.tuning().min_interval.map_or(Spacing::Any, Spacing::Every),
+        };
+        match (spacing, queue.aggregate_interval()) {
+            (Spacing::Any, Some(least)) => Spacing::Every(least),
+            (Spacing::Every(interval), Some(least)) => Spacing::Every(interval.max(least)),
+            (spacing, _) => spacing,
         }
     }
 
@@ -583,7 +634,7 @@ impl SubShared {
         for queue in state.keys.values_mut() {
             queue.rate_hz = ewma(queue.rate_hz, queue.arrivals as f64 / interval_secs.max(1e-3));
             queue.arrivals = 0;
-            max_hz += self.tuning().max_hz.map_or(queue.rate_hz, |max| max.min(queue.rate_hz));
+            max_hz += self.tuning().max_hz.map_or(queue.sendable_hz(), |max| max.min(queue.sendable_hz()));
         }
         let frames_sent = state.stats.frames_sent - state.accounted_frames_sent;
         state.accounted_frames_sent = state.stats.frames_sent;
@@ -762,78 +813,89 @@ impl SubShared {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        let payload_len = sample.payload().len();
-        {
-            let mut state = self.state.lock();
-            let seq = state.next_seq;
-            state.next_seq = state.next_seq.wrapping_add(1);
-            state.stats.received += 1;
-            state.stats.queued += 1;
-            state.stats.queued_bytes += payload_len;
-            let timestamp_ms = sample_timestamp_ms(&sample);
-            let received_ms = now_unix_ms();
-            state.stats.max_receive_lag_ms = state.stats.max_receive_lag_ms.max(received_ms - timestamp_ms);
-            let pending = Pending {
-                encoding: sample.encoding().clone(),
-                kind: sample.kind(),
-                attachment: sample.attachment().cloned(),
-                timestamp_ms,
-                received_ms,
-                seq,
-                // filled in below, where the key's own queue is
-                key_seq: 0,
-                arrived: Instant::now(),
-                priority: self.priority_override.unwrap_or(sample.priority() as u8),
-                payload: sample.payload().clone(),
-            };
-            let key = self
-                .key_prefix
-                .as_ref()
-                .and_then(|prefix| sample.key_expr().as_str().strip_prefix(prefix.as_str()))
-                .unwrap_or(sample.key_expr().as_str());
-            let state = &mut *state;
-            let queue = match state.keys.get_mut(key) {
-                Some(queue) => queue,
-                None => state.keys.entry(key.to_owned()).or_default(),
-            };
-            queue.received += 1;
-            let mut pending = pending;
-            pending.key_seq = queue.received;
+        let mut state = self.state.lock();
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let timestamp_ms = sample_timestamp_ms(&sample);
+        let received_ms = now_unix_ms();
+        state.stats.max_receive_lag_ms = state.stats.max_receive_lag_ms.max(received_ms - timestamp_ms);
+        let pending = Pending {
+            encoding: sample.encoding().clone(),
+            kind: sample.kind(),
+            attachment: sample.attachment().cloned(),
+            timestamp_ms,
+            received_ms,
+            seq,
+            // filled in by `enqueue`, where the key's own queue is
+            key_seq: 0,
+            arrived: Instant::now(),
+            aggregated: false,
+            priority: self.priority_override.unwrap_or(sample.priority() as u8),
+            payload: sample.payload().clone(),
+        };
+        let zenoh_key = sample.key_expr().as_str();
+        let key = self.key_prefix.as_ref().and_then(|prefix| zenoh_key.strip_prefix(prefix.as_str())).unwrap_or(zenoh_key);
+        self.enqueue(&mut state, key, zenoh_key, pending);
+        drop(state);
+        self.data_ready.notify_one();
+    }
+
+    /// Queues an arrived sample on its key (`key` without the encoding's prefix, `zenoh_key` with it).
+    fn enqueue(&self, state: &mut SubState, key: &str, zenoh_key: &str, mut pending: Pending) {
+        let payload_len = pending.payload.len();
+        state.stats.received += 1;
+        state.stats.queued += 1;
+        state.stats.queued_bytes += payload_len;
+        let queue = match state.keys.get_mut(key) {
+            Some(queue) => queue,
+            None => state.keys.entry(key.to_owned()).or_insert_with(|| KeyQueue {
+                aggregator: self.codec.is_none().then(|| self.codecs.aggregator_for(zenoh_key)).flatten(),
+                ..KeyQueue::default()
+            }),
+        };
+        queue.received += 1;
+        queue.arrivals += 1;
+        queue.last_arrival = Some(Instant::now());
+        pending.key_seq = queue.received;
+        let waiting_bytes = queue.items.back().map_or(0, |waiting| waiting.payload.len());
+        if aggregate(queue, &mut pending, key) == Some(true) {
+            // the placeholder now carries this sample's payload in place of its own
+            state.stats.queued -= 1;
+            state.stats.queued_bytes -= waiting_bytes;
+            state.stats.aggregated += 1;
+        } else {
             queue.items.push_back(pending);
-            queue.arrivals += 1;
-            queue.last_arrival = Some(Instant::now());
-            // trimmed here too: a sender blocked on a stalled page never reaches `next`, and the queue grew without bound
-            let max_age = self.delivery.max_age_ms.map(|max_age_ms| crate::secs(max_age_ms / 1000.0));
-            if let Some(limit) = max_age.or(self.delivery.reliable.then_some(self.reliable_max_backlog)) {
-                let now = Instant::now();
-                while queue.items.len() > 1 && queue.items.front().is_some_and(|item| now.duration_since(item.arrived) > limit) {
-                    state.stats.unqueue(&queue.items.pop_front().unwrap());
-                    *if max_age.is_some() { &mut state.stats.dropped_age } else { &mut state.stats.dropped_queue } += 1;
-                }
+        }
+        // trimmed here too: a sender blocked on a stalled page never reaches `next`, and the queue grew without bound
+        let max_age = self.delivery.max_age_ms.map(|max_age_ms| crate::secs(max_age_ms / 1000.0));
+        if let Some(limit) = max_age.or(self.delivery.reliable.then_some(self.reliable_max_backlog)) {
+            let now = Instant::now();
+            while queue.items.len() > 1 && queue.items.front().is_some_and(|item| now.duration_since(item.arrived) > limit) {
+                state.stats.unqueue(&queue.items.pop_front().unwrap());
+                *if max_age.is_some() { &mut state.stats.dropped_age } else { &mut state.stats.dropped_queue } += 1;
             }
-            state.payload_bytes = ewma(state.payload_bytes, payload_len as f64);
-            if let Some(cap) = self.delivery.queue {
-                let stream_decoded = self.stream_decoded.load(Ordering::Relaxed);
-                let cap = if stream_decoded { cap.max(self.stream_decode_backlog) } else { cap };
-                let away = queue.last_taken.map(|taken| Instant::now().duration_since(taken).as_secs_f64() * 1000.0);
-                while queue.items.len() > cap {
-                    state.stats.unqueue(&queue.items.pop_front().unwrap());
-                    state.stats.dropped_queue += 1;
-                    if stream_decoded {
-                        // a dropped sample costs such a stream every picture until the publisher's next keyframe, so
-                        // what the consumer was doing for long enough to let `cap` samples pile up is worth knowing by
-                        // name. It is rare by construction: once per keyframe interval at worst
-                        state.stats.worst_consumer_gap_ms = state.stats.worst_consumer_gap_ms.max(away.unwrap_or_default());
-                        log::warn!(
-                            "{key}: a sample was dropped with {} queued, {} since the send loop last took one — the decoder has to start over at the publisher's next keyframe",
-                            queue.items.len(),
-                            away.map_or("no sample yet".to_owned(), |away| format!("{away:.0} ms"))
-                        );
-                    }
+        }
+        state.payload_bytes = ewma(state.payload_bytes, payload_len as f64);
+        if let Some(cap) = self.delivery.queue {
+            let stream_decoded = self.stream_decoded.load(Ordering::Relaxed);
+            let cap = if stream_decoded { cap.max(self.stream_decode_backlog) } else { cap };
+            let away = queue.last_taken.map(|taken| Instant::now().duration_since(taken).as_secs_f64() * 1000.0);
+            while queue.items.len() > cap {
+                state.stats.unqueue(&queue.items.pop_front().unwrap());
+                state.stats.dropped_queue += 1;
+                if stream_decoded {
+                    // a dropped sample costs such a stream every picture until the publisher's next keyframe, so
+                    // what the consumer was doing for long enough to let `cap` samples pile up is worth knowing by
+                    // name. It is rare by construction: once per keyframe interval at worst
+                    state.stats.worst_consumer_gap_ms = state.stats.worst_consumer_gap_ms.max(away.unwrap_or_default());
+                    log::warn!(
+                        "{key}: a sample was dropped with {} queued, {} since the send loop last took one — the decoder has to start over at the publisher's next keyframe",
+                        queue.items.len(),
+                        away.map_or("no sample yet".to_owned(), |away| format!("{away:.0} ms"))
+                    );
                 }
             }
         }
-        self.data_ready.notify_one();
     }
 
     /// Next frame to send (highest priority, then oldest), or when to look again.
@@ -850,6 +912,18 @@ impl SubShared {
 
     /// The key to send next and, when `take`, its sample (taken off the queue).
     fn next(&self, now: Instant, take: bool) -> (Option<(String, Option<Pending>)>, Option<Instant>) {
+        loop {
+            match self.next_once(now, take) {
+                // an aggregate with nothing to send this time: its key waits out its interval, so look again
+                Err(()) => continue,
+                Ok(next) => return next,
+            }
+        }
+    }
+
+    /// `next`, or Err when the sample it took was an aggregate that made no message.
+    #[allow(clippy::type_complexity)]
+    fn next_once(&self, now: Instant, take: bool) -> Result<(Option<(String, Option<Pending>)>, Option<Instant>), ()> {
         let mut state = self.state.lock();
         let state = &mut *state;
         if let Some(max_age_ms) = self.delivery.max_age_ms {
@@ -902,15 +976,15 @@ impl SubShared {
             }
         }
         let Some((key, _)) = best else {
-            return (None, wake_at);
+            return Ok((None, wake_at));
         };
         let key = key.clone();
         if !take {
-            return (Some((key, None)), wake_at);
+            return Ok((Some((key, None)), wake_at));
         }
         let spacing = self.key_interval(&state.keys[&key], &state.allocation, state.probing);
         let queue = state.keys.get_mut(&key).unwrap();
-        let item = queue.items.pop_front().unwrap();
+        let mut item = queue.items.pop_front().unwrap();
         queue.next_due = match spacing {
             // on schedule: the next is due an interval after this one was
             Spacing::Every(interval) => Some(match queue.next_due {
@@ -924,7 +998,18 @@ impl SubShared {
         };
         queue.last_taken = Some(now);
         state.stats.unqueue(&item);
-        (Some((key, Some(item))), wake_at)
+        if item.aggregated {
+            let (aggregator, _) = queue.aggregator.as_mut().expect("an aggregated sample's key has its aggregator");
+            match aggregator.take() {
+                Ok(Some(message)) => item.payload = ZBytes::from(message),
+                Ok(None) => return Err(()),
+                Err(error) => {
+                    log::warn!("{key}: the aggregator made no message: {error:#}");
+                    return Err(());
+                }
+            }
+        }
+        Ok((Some((key, Some(item))), wake_at))
     }
 
     /// Page consumed every frame up to `frame_id` (4-byte little endian message on the sub channel).
@@ -1466,6 +1551,7 @@ mod tests {
             key_seq: seq as u64 + 1,
             arrived,
             priority,
+            aggregated: false,
         }
     }
 
@@ -1480,6 +1566,73 @@ mod tests {
                 queue.items.pop_front();
             }
         }
+    }
+
+    /// Sums each sample's single byte since the last send, and sends nothing when there were none.
+    struct Sum;
+    struct SumOf(u32);
+    impl crate::SampleAggregate for Sum {
+        fn applies(&self, key: &str) -> bool {
+            key.ends_with("count")
+        }
+        fn start(&self, _key: &str) -> Box<dyn crate::Aggregator> {
+            Box::new(SumOf(0))
+        }
+    }
+    impl crate::Aggregator for SumOf {
+        fn add(&mut self, payload: &[u8]) -> anyhow::Result<()> {
+            anyhow::ensure!(payload.len() == 1, "one byte");
+            self.0 += payload[0] as u32;
+            Ok(())
+        }
+        fn take(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok((self.0 > 0).then(|| std::mem::take(&mut self.0).to_be_bytes().to_vec()))
+        }
+    }
+
+    #[test]
+    fn an_aggregated_key_sends_one_message_an_interval_for_everything_since_the_last() {
+        let aggregate = crate::aggregate::KeyAggregate { aggregate: Arc::new(Sum), max_hz: 10.0 };
+        let registry = Arc::new(EncodingRegistry::new([]).unwrap().with_aggregates(vec![aggregate]));
+        let shared = SubShared::new(
+            &SubOpts::parse(&serde_json::json!({"delivery":"reliable"})).unwrap(),
+            Resolved { encoding: None, channel: Channel::Data, output: EncodingOutput::Data },
+            registry,
+            Arc::default(),
+            DEFAULT_RELIABLE_MAX_BACKLOG,
+            DEFAULT_STREAM_DECODE_BACKLOG,
+        );
+        let sample = |seq: u32, payload: Vec<u8>| Pending { payload: ZBytes::from(payload), ..pending(seq, 5, Instant::now()) };
+        let push = |key: &str, item: Pending| shared.enqueue(&mut shared.state.lock(), key, key, item);
+        let t0 = Instant::now();
+        let sent = |at: Duration| shared.pick(t0 + at).0.map(|(key, item)| (key, item.payload.to_bytes().to_vec(), item.seq));
+        // the first goes at once
+        push("robot/count", sample(0, vec![1]));
+        assert_eq!(sent(Duration::ZERO), Some(("robot/count".into(), 1u32.to_be_bytes().to_vec(), 0)));
+        // 1 kHz for the next 100 ms: one message, the sum, numbered as the newest sample
+        for seq in 1..=100 {
+            push("robot/count", sample(seq, vec![2]));
+        }
+        assert_eq!((shared.stats().queued, shared.stats().aggregated), (1, 99));
+        assert!(sent(Duration::from_millis(50)).is_none(), "held to 10 Hz");
+        assert_eq!(sent(Duration::from_millis(100)), Some(("robot/count".into(), 200u32.to_be_bytes().to_vec(), 100)));
+        assert_eq!((shared.stats().queued, shared.stats().queued_bytes), (0, 0));
+        // a sample the aggregator refuses goes as published, beside the aggregate
+        push("robot/count", sample(101, vec![3]));
+        push("robot/count", sample(102, vec![9, 9]));
+        assert_eq!(sent(Duration::from_millis(200)).map(|(_, payload, _)| payload), Some(3u32.to_be_bytes().to_vec()));
+        assert_eq!(sent(Duration::from_millis(300)).map(|(_, payload, _)| payload), Some(vec![9, 9]));
+        // a key it doesn't apply to is queued as ever
+        push("robot/odom", sample(103, vec![1]));
+        push("robot/odom", sample(104, vec![2]));
+        assert_eq!(shared.stats().queued, 2);
+    }
+
+    #[test]
+    fn an_infinite_max_hz_sends_every_sample_as_published() {
+        let aggregate = crate::aggregate::KeyAggregate { aggregate: Arc::new(Sum), max_hz: f64::INFINITY };
+        let registry = EncodingRegistry::new([]).unwrap().with_aggregates(vec![aggregate]);
+        assert!(registry.aggregator_for("robot/count").is_none());
     }
 
     #[test]

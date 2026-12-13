@@ -79,6 +79,7 @@ pub struct ServerBuilder {
     disconnected_grace: Duration,
     connect_timeout: Duration,
     encodings: Vec<Arc<dyn MessageEncoding>>,
+    aggregates: Vec<crate::aggregate::KeyAggregate>,
     authorize: Option<Arc<Authorize>>,
     lease_groups: HashMap<String, Vec<String>>,
     slowest_lease_heartbeat_allowed: Duration,
@@ -122,6 +123,7 @@ impl Default for ServerBuilder {
             disconnected_grace: crate::peer::DEFAULT_DISCONNECTED_GRACE,
             connect_timeout: crate::peer::DEFAULT_CONNECT_TIMEOUT,
             encodings: Vec::new(),
+            aggregates: Vec::new(),
             authorize: None,
             lease_groups: HashMap::new(),
             slowest_lease_heartbeat_allowed: Duration::from_secs(60),
@@ -297,6 +299,18 @@ impl ServerBuilder {
         self
     }
 
+    /// Aggregates the samples of every key `aggregate` applies to, and sends such a key at most `max_hz` times a
+    /// second: each subscription's [`Aggregator`](crate::Aggregator) for the key takes in every sample and makes the
+    /// message sent in their place. A sample after a quiet spell goes at once, ones that come sooner wait for the
+    /// interval, so a key published slower than `max_hz` is not held back. For transforms published at 1 kHz: each
+    /// connection gets `max_hz` messages a second, each with every edge's latest. Only subscriptions without an
+    /// `encoding` (raw bytes) aggregate; the first registered aggregate that applies to a key is its. An infinite
+    /// `max_hz` is no cap: the key's samples go as published, never aggregated.
+    pub fn aggregate(mut self, aggregate: Arc<dyn crate::SampleAggregate>, max_hz: f64) -> Self {
+        self.aggregates.push(crate::aggregate::KeyAggregate { aggregate, max_hz });
+        self
+    }
+
     /// Decides what each connection may do, from its bearer token (`connect(url, { token })`) and headers; it runs on
     /// every offer, so a reconnect is authorized afresh. Without a hook everyone gets [`Grant::all`].
     pub fn authorize(mut self, hook: impl Fn(Option<&str>, &HeaderMap) -> Result<Grant, String> + Send + Sync + 'static) -> Self {
@@ -448,9 +462,11 @@ impl ServerBuilder {
             "disconnected_grace and connect_timeout must be more than 0"
         );
         self.video_policy.validate()?;
+        ensure!(self.aggregates.iter().all(|entry| entry.max_hz > 0.0), "an aggregate's max_hz must be more than 0 (infinite = no cap)");
         let codecs = EncodingRegistry::new(self.encodings)?
             .with_video(self.video_encoders, self.video_policy)
-            .with_encode_timeout(self.encode_timeout);
+            .with_encode_timeout(self.encode_timeout)
+            .with_aggregates(self.aggregates);
         let mut config = self.zenoh_config.unwrap_or_default();
         if config.get_json("adminspace/enabled").is_ok_and(|enabled| enabled == "true") {
             log::warn!(

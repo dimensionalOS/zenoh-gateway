@@ -39,6 +39,7 @@
 
 #![warn(missing_docs)]
 
+mod aggregate;
 mod allocator;
 mod api;
 mod audio;
@@ -61,6 +62,7 @@ mod rtp_pacer;
 mod server;
 mod subscription;
 
+pub use aggregate::{Aggregator, SampleAggregate};
 pub use auth::{Acl, AclMessage, AclRule, Flow, Grant, OnRefused, Permission};
 pub use debug_log::DebugThresholds;
 /// The built-in AV1 encoder (feature `av1`), beside [`H264Encoder`], for an encoding that supplies its own.

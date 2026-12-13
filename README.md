@@ -163,6 +163,7 @@ let server = zenoh_gateway::Server::builder()
     .encoding(TextUppercase)               // a message encoding, below
     .initial_bandwidth_bytes_per_sec(64_000.0)   // optional: each browser's first guess (the default)
     .reliable_max_backlog(Duration::from_secs(2))  // optional: how long reliable samples wait for a slow page (the default)
+    .aggregate(Arc::new(LatestTf), 120.0)  // optional: a key published at 1 kHz goes as one message per 1/120 s (see SPEC)
     .build()
     .await?;
 let running = server.bind(("0.0.0.0", 7448)).await?;   // port 0 = any free port

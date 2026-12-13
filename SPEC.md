@@ -199,7 +199,12 @@ What `reliable` guarantees: samples of a key arrive in order, each at most once,
 keeps up. Under congestion a key's queue on the gateway is bounded by time, not grown without limit: a sample that has
 waited `reliable_max_backlog` (default 2 s) is dropped once a newer sample of the same key waits behind it (so the newest is always delivered, and a key
 that publishes once, like tf_static, never loses it). Drops count in `droppedQueue` and show as `seq` gaps. A stream that
-must coalesce by content (tf by child frame) needs an encoding that does it; the gateway doesn't parse payloads.
+must coalesce by content (tf by edge) uses `ServerBuilder::aggregate(aggregate, max_hz)`: for each raw subscription
+and key the aggregate applies to, an `Aggregator` takes in every sample and makes the one message sent in their place
+at most `max_hz` times a second (a sample after a quiet spell goes at once; an infinite `max_hz` sends every sample as
+published). It keeps state across sends, so it can send the latest per edge, a sum, or deltas from what it sent last.
+Samples it took in without a message of their own count in `aggregated`. The gateway still doesn't parse payloads; the
+aggregate does (zenoh-dimos-codecs has dimos tf at 120 Hz).
 
 ## Client
 

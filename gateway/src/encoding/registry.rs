@@ -135,6 +135,8 @@ pub struct EncodingRegistry {
     pub video_sessions: crate::media::VideoSessions,
     /// the longest a decode or encode may take before it is given up on (`ServerBuilder::encode_timeout`)
     pub encode_timeout: Duration,
+    /// `ServerBuilder::aggregate`'s, in the order registered (the first that applies to a key is its)
+    pub(crate) aggregates: Vec<crate::aggregate::KeyAggregate>,
 }
 
 /// A subscription's encoding (None = raw bytes), its channel, and what it sends there.
@@ -178,6 +180,7 @@ impl EncodingRegistry {
             video_policy: VideoPolicy::default(),
             video_sessions: Default::default(),
             encode_timeout: DEFAULT_ENCODE_TIMEOUT,
+            aggregates: Vec::new(),
         })
     }
 
@@ -193,6 +196,18 @@ impl EncodingRegistry {
     /// The longest a decode or encode may take (see [`Self::encode_timeout`]).
     pub fn with_encode_timeout(self, encode_timeout: Duration) -> Self {
         EncodingRegistry { encode_timeout, ..self }
+    }
+
+    /// The sample aggregates (see `ServerBuilder::aggregate`).
+    pub(crate) fn with_aggregates(self, aggregates: Vec<crate::aggregate::KeyAggregate>) -> Self {
+        EncodingRegistry { aggregates, ..self }
+    }
+
+    /// A new aggregator for `key` and the most often it may send, if an aggregate applies with a finite `max_hz`
+    /// (an infinite one is no cap: the key goes as published).
+    pub(crate) fn aggregator_for(&self, key: &str) -> Option<(Box<dyn crate::Aggregator>, f64)> {
+        let entry = self.aggregates.iter().find(|entry| entry.aggregate.applies(key))?;
+        entry.max_hz.is_finite().then(|| (entry.aggregate.start(key), entry.max_hz))
     }
 
     /// A new encoder of `format` for a video encoding: its own, else the server's, else the built-in one, else why none.
