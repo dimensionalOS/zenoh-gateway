@@ -801,6 +801,59 @@ pub async fn stop_tracks(connection: &Arc<dyn PeerConnection>, dropped: &[Arc<Me
     }
 }
 
+/// Applies the offer and answers it; with `sender`, the mid of the m-line its transceiver was bound to, checked
+/// before answering so a failure leaves the offer pending (and undoable).
+async fn answer_offer(
+    connection: &Arc<dyn PeerConnection>,
+    offer: RTCSessionDescription,
+    sender: Option<&Arc<dyn RtpSender>>,
+) -> Result<(RTCSessionDescription, Option<String>)> {
+    connection.set_remote_description(offer).await?;
+    let mid = match sender {
+        Some(sender) => {
+            let mut mid = None;
+            for transceiver in connection.get_transceivers().await {
+                if let Ok(Some(transceiver_sender)) = transceiver.sender().await
+                    && transceiver_sender.id() == sender.id()
+                {
+                    mid = transceiver.mid().await?;
+                }
+            }
+            Some(mid.context("the offer had no new m-line for the track (add a recvonly transceiver of its kind before renegotiating)")?)
+        }
+        None => None,
+    };
+    let answer = connection.create_answer(None).await?;
+    connection.set_local_description(answer).await?;
+    let local = connection.local_description().await.context("no local description after renegotiation")?;
+    Ok((local, mid))
+}
+
+/// A renegotiation that failed leaves the connection as the last completed one did: its pending offer rolled back
+/// (else every later offer is refused, "have-remote-offer") and the track it added stopped (else the next offer's
+/// m-line pairs with that orphan instead of the new track).
+async fn undo_renegotiation(connection: &Arc<dyn PeerConnection>, sender: Option<&Arc<dyn RtpSender>>) {
+    if connection.pending_remote_description().await.is_some() {
+        match RTCSessionDescription::rollback(None) {
+            Ok(rollback) => {
+                if let Err(error) = connection.set_remote_description(rollback).await {
+                    log::warn!("rolling back a failed renegotiation: {error}");
+                }
+            }
+            Err(error) => log::warn!("rolling back a failed renegotiation: {error}"),
+        }
+    }
+    let Some(sender) = sender else { return };
+    for transceiver in connection.get_transceivers().await {
+        if let Ok(Some(transceiver_sender)) = transceiver.sender().await
+            && transceiver_sender.id() == sender.id()
+            && let Err(error) = transceiver.stop().await
+        {
+            log::warn!("stopping a failed renegotiation's track: {error}");
+        }
+    }
+}
+
 /// Applies a browser offer (renegotiation over `control`). With `add` (a track format), first adds
 /// a track, which pairs with the offer's new recvonly m-line of its kind, and returns it with its mid.
 pub async fn renegotiate(connection: &Arc<dyn PeerConnection>, offer: RTCSessionDescription, add: Option<&'static str>, rate: &Arc<VideoRate>) -> Result<(RTCSessionDescription, Option<Arc<MediaTrack>>)> {
@@ -822,20 +875,15 @@ pub async fn renegotiate(connection: &Arc<dyn PeerConnection>, offer: RTCSession
     } else {
         None
     };
-    connection.set_remote_description(offer).await?;
-    let answer = connection.create_answer(None).await?;
-    connection.set_local_description(answer).await?;
-    let local = connection.local_description().await.context("no local description after renegotiation")?;
-    let (Some((track, sender, ssrc)), Some(mime)) = (added, add) else { return Ok((local, None)) };
-    let mut mid = None;
-    for transceiver in connection.get_transceivers().await {
-        if let Ok(Some(transceiver_sender)) = transceiver.sender().await
-            && transceiver_sender.id() == sender.id()
-        {
-            mid = transceiver.mid().await?;
+    let answered = answer_offer(connection, offer, added.as_ref().map(|(_, sender, _)| sender)).await;
+    let (local, mid) = match answered {
+        Ok(answered) => answered,
+        Err(error) => {
+            undo_renegotiation(connection, added.as_ref().map(|(_, sender, _)| sender)).await;
+            return Err(error);
         }
-    }
-    let mid = mid.context("the offer had no new m-line for the track (add a recvonly transceiver of its kind before renegotiating)")?;
+    };
+    let (Some((track, sender, ssrc)), Some(mime), Some(mid)) = (added, add, mid) else { return Ok((local, None)) };
     let payload_type = negotiated_payload_type(&sender, mime).await.with_context(|| format!("the browser did not accept {mime}"))?;
     let keyframe_requested = Arc::new(AtomicBool::new(true));
     let dropped = Arc::new(tokio::sync::Notify::new());
@@ -1808,5 +1856,83 @@ mod tests {
         assert_eq!(f64::from_le_bytes(with[64..72].try_into().unwrap()), 101.0);
         assert_eq!((u16::from_le_bytes([with[72], with[73]]), &with[74..86]), (12, &b"cam2_optical"[..]), "0.5.31's layout first");
         assert_eq!(crate::frame::decode_header(&with[64..]), Some((sent[2].header.clone().unwrap(), Some(("image/raw".into(), Some(vec![9]))))), "then the exact stamp, seq and the sample's encoding and attachment");
+    }
+
+    async fn loopback_connection() -> (Arc<dyn webrtc::peer_connection::PeerConnection>, Arc<super::VideoRate>) {
+        use webrtc::peer_connection::{PeerConnectionBuilder, PeerConnectionEventHandler};
+        struct NoEvents;
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for NoEvents {}
+        let (media_engine, interceptors, rate, _) = super::media_setup(64_000.0).unwrap();
+        let connection = PeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(interceptors)
+            .with_handler(Arc::new(NoEvents))
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .build()
+            .await
+            .unwrap();
+        (Arc::new(connection), rate)
+    }
+
+    /// The browser adds a recvonly video transceiver and offers (as a page does to open a video channel).
+    async fn browser_offer(browser: &Arc<dyn webrtc::peer_connection::PeerConnection>) -> (super::RTCSessionDescription, String) {
+        use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
+        use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+        let init = RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, streams: vec![], send_encodings: vec![] };
+        browser.add_transceiver_from_kind(RtpCodecKind::Video, Some(init)).await.unwrap();
+        let offer = browser.create_offer(None).await.unwrap();
+        browser.set_local_description(offer).await.unwrap();
+        let offer = browser.local_description().await.unwrap();
+        let mid = offer.sdp.rsplit("a=mid:").next().unwrap().lines().next().unwrap().trim().to_owned();
+        (offer, mid)
+    }
+
+    async fn answer_browser(browser: &Arc<dyn webrtc::peer_connection::PeerConnection>, answer: super::RTCSessionDescription) {
+        browser.set_remote_description(super::RTCSessionDescription::answer(answer.sdp).unwrap()).await.unwrap();
+    }
+
+    /// Firefox (max-bundle) offers each new m-line at port 0 with `a=bundle-only`, and keeps offering a transceiver it
+    /// stopped before it was ever negotiated as a port-0 m-line with no mid. The track must bind to the bundle-only
+    /// m-line (it was taken as rejected: "the offer had no new m-line"), with every m-line answered.
+    #[tokio::test]
+    async fn a_firefox_bundle_only_offer_binds_its_video_track() {
+        let (gateway, rate) = loopback_connection().await;
+        let (browser, _) = loopback_connection().await;
+        let (offer, first_mid) = browser_offer(&browser).await;
+        let (answer, track) = super::renegotiate(&gateway, offer, Some("video/H264"), &rate).await.unwrap();
+        assert_eq!(track.unwrap().mid, first_mid);
+        answer_browser(&browser, answer).await;
+
+        let (offer, mid) = browser_offer(&browser).await;
+        let (head, new_section) = offer.sdp.rsplit_once("m=video ").unwrap();
+        let new_section = new_section.replacen("9 ", "0 ", 1).replacen("\r\n", "\r\na=bundle-only\r\n", 1);
+        let firefox = format!("{head}m=video 0 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP4 0.0.0.0\r\na=inactive\r\nm=video {new_section}");
+        let firefox = super::RTCSessionDescription::offer(firefox).unwrap();
+        let (answer, track) = super::renegotiate(&gateway, firefox, Some("video/H264"), &rate).await.unwrap();
+        assert_eq!(track.unwrap().mid, mid, "bound to the bundle-only m-line");
+        assert_eq!(answer.sdp.matches("m=video").count(), 3, "every offered m-line answered");
+    }
+
+    /// A renegotiation the gateway refuses leaves the connection as the last completed one: its offer rolled back
+    /// (not stuck in have-remote-offer) and its track gone (not paired with the next offer's m-line instead).
+    #[tokio::test]
+    async fn a_failed_renegotiation_leaves_the_connection_usable() {
+        let (gateway, rate) = loopback_connection().await;
+        let (browser, _) = loopback_connection().await;
+        let (offer, _) = browser_offer(&browser).await;
+        let (answer, _) = super::renegotiate(&gateway, offer, Some("video/H264"), &rate).await.unwrap();
+        answer_browser(&browser, answer).await;
+
+        // an offer with no new m-line for the track is refused
+        let stale = browser.create_offer(None).await.unwrap();
+        let Err(error) = super::renegotiate(&gateway, stale, Some("video/H264"), &rate).await else { panic!("accepted") };
+        assert!(format!("{error:#}").contains("no new m-line"), "{error:#}");
+        assert!(gateway.pending_remote_description().await.is_none(), "the refused offer is rolled back");
+
+        let (offer, mid) = browser_offer(&browser).await;
+        let (answer, track) = super::renegotiate(&gateway, offer, Some("video/H264"), &rate).await.unwrap();
+        assert_eq!(track.unwrap().mid, mid, "the next track binds to the next m-line");
+        answer_browser(&browser, answer).await;
     }
 }
