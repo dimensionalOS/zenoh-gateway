@@ -5077,7 +5077,7 @@ dependencies = [
 
 [[package]]
 name = "zenoh-gateway"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5489,9 +5489,9 @@ dependencies = [
 
 [[package]]
 name = "zenoh-web-rtc"
-version = "0.21.0-zw.6"
+version = "0.21.0-zw.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc0a29e0798582a57ff429184fbf0ea56e2a106749c09f22b1f22d23eab5cc3e"
+checksum = "8d86c97eef3c8db50d1f34aabc0b07c19d04e5a09b2ad9b371eaca91f377820e"
 dependencies = [
  "bytes",
  "hex",
@@ -5525,9 +5525,9 @@ dependencies = [
 
 [[package]]
 name = "zenoh-web-rtc-datachannel"
-version = "0.21.0-zw.6"
+version = "0.21.0-zw.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e984237acd841ac990de8b36b3b08ed58b8f9e62fc45e9cf65af6def4bfe875"
+checksum = "9464632f4bd2a0d31bb8e508c25d0561d558a1c89f7246e8e3e4147da6cddbad"
 dependencies = [
  "bytes",
  "log",
@@ -5538,9 +5538,9 @@ dependencies = [
 
 [[package]]
 name = "zenoh-web-rtc-sctp"
-version = "0.21.0-zw.6"
+version = "0.21.0-zw.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fd062f61b123cd18658aad60300e76524f629b14ddbc07ae1b9cd3179fac376"
+checksum = "7ec985a0bf97adeb5643ea3206a7e15d9a3c3745bb029873413972788334c08f"
 dependencies = [
  "bytes",
  "crc32c",
@@ -5554,9 +5554,9 @@ dependencies = [
 
 [[package]]
 name = "zenoh-web-rtc-srtp"
-version = "0.21.0-zw.6"
+version = "0.21.0-zw.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00f0044c736d2cf70e0909a9cd0de6867ed6fb97a5f7ac8e584ec2ce402c9f1a"
+checksum = "925b447fa3b59a7f55098d90d1299c2b09784579e962b75af013cfcc2510d9fb"
 dependencies = [
  "byteorder",
  "bytes",
@@ -5568,9 +5568,9 @@ dependencies = [
 
 [[package]]
 name = "zenoh-web-webrtc"
-version = "0.21.0-zw.6"
+version = "0.21.0-zw.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34d2e9b3cc89196ff6f3bb0e39cd845c1ba074f00eb7d2b14313d0d3095e0e6f"
+checksum = "32777cbbac47233b2c46f7540a82aeb6de82ef47c7528f1e2fa40e7b514ddc61"
 dependencies = [
  "async-broadcast",
  "async-channel",
