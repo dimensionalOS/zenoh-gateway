@@ -1039,9 +1039,7 @@ impl Drop for PendingPeer {
     }
 }
 
-/// The candidate the answer waits for (then goes without waiting for gathering to complete): a relay with a TURN server,
-/// a public (server reflexive) address with only STUN, none without either (host candidates gather at once). A STUN
-/// server one interface can't reach kept gathering open until GATHER_TIMEOUT, holding every connect for 5 s.
+/// The candidate the answer waits for (relay with TURN, srflx with STUN, else gathering complete): an unreachable STUN server held every answer GATHER_TIMEOUT.
 fn answer_on(ice_servers: &[RTCIceServer]) -> Option<RTCIceCandidateType> {
     let has = |prefix: &str| ice_servers.iter().flat_map(|server| &server.urls).any(|url| url.to_ascii_lowercase().starts_with(prefix));
     if has("turn") {

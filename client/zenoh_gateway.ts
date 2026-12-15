@@ -690,11 +690,7 @@ function waitOpen(channel: RTCDataChannel, timeoutMs: number): Promise<void> {
     })
 }
 
-/**
- * The candidate type the offer needs before it can go: a relay with a TURN server (or relay-only), a server-reflexive
- * (public) address with only STUN, else just a host one. Browsers can take many seconds to call gathering "complete" (a
- * STUN server that never answers on one interface), so waiting for it held every connect for the whole timeout.
- */
+/** the candidate the offer waits for (relay with TURN, srflx with STUN, else host): browsers can take seconds to call gathering complete */
 export function neededCandidate(iceServers: RTCIceServer[], policy: RTCIceTransportPolicy): RTCIceCandidateType {
     const urls = iceServers.flatMap((server) => typeof server.urls === "string" ? [server.urls] : server.urls)
     if (policy === "relay" || urls.some((url) => /^turns?:/i.test(url))) {
