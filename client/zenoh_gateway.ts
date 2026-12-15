@@ -690,14 +690,29 @@ function waitOpen(channel: RTCDataChannel, timeoutMs: number): Promise<void> {
     })
 }
 
-function waitIceGathering(peer: RTCPeerConnection): Promise<void> {
-    if (peer.iceGatheringState === "complete") {
+/**
+ * The candidate type the offer needs before it can go: a relay with a TURN server (or relay-only), a server-reflexive
+ * (public) address with only STUN, else just a host one. Browsers can take many seconds to call gathering "complete" (a
+ * STUN server that never answers on one interface), so waiting for it held every connect for the whole timeout.
+ */
+export function neededCandidate(iceServers: RTCIceServer[], policy: RTCIceTransportPolicy): RTCIceCandidateType {
+    const urls = iceServers.flatMap((server) => typeof server.urls === "string" ? [server.urls] : server.urls)
+    if (policy === "relay" || urls.some((url) => /^turns?:/i.test(url))) {
+        return "relay"
+    }
+    return urls.some((url) => /^stuns?:/i.test(url)) ? "srflx" : "host"
+}
+
+function waitIceGathering(peer: RTCPeerConnection, needed: RTCIceCandidateType): Promise<void> {
+    const has = () => (peer.localDescription?.sdp ?? "").split("\n").some((line) => line.startsWith("a=candidate:") && line.includes(` typ ${needed}`))
+    if (peer.iceGatheringState === "complete" || has()) {
         return Promise.resolve()
     }
     return new Promise((resolve) => {
         const finish = () => {
             clearTimeout(timer)
             peer.removeEventListener("icegatheringstatechange", onChange)
+            peer.removeEventListener("icecandidate", onCandidate)
             resolve()
         }
         const onChange = () => {
@@ -705,8 +720,14 @@ function waitIceGathering(peer: RTCPeerConnection): Promise<void> {
                 finish()
             }
         }
+        const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+            if (event.candidate?.type === needed) {
+                finish()
+            }
+        }
         const timer = setTimeout(finish, gatherTimeoutMs)
         peer.addEventListener("icegatheringstatechange", onChange)
+        peer.addEventListener("icecandidate", onCandidate)
     })
 }
 
@@ -1873,7 +1894,7 @@ export class ZenohGateway {
         }
         try {
             await peer.setLocalDescription(await peer.createOffer())
-            await waitIceGathering(peer)
+            await waitIceGathering(peer, neededCandidate(iceServers, iceTransportPolicy ?? "all"))
             const response = await fetch(`${this.url}/offer`, {
                 method: "POST",
                 headers: { "content-type": "application/json", ...auth },

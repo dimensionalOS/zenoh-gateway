@@ -28,8 +28,8 @@ use tokio::sync::mpsc;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceGatheringState,
-    RTCPeerConnectionState, RTCSessionDescription, SettingEngineBuilder,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceCandidateType, RTCIceGatheringState,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription, SettingEngineBuilder,
 };
 use zenoh::qos::{CongestionControl, Priority, Reliability};
 
@@ -867,12 +867,13 @@ impl Gateway {
         });
         let port = self.reserve_udp_port(peer_id)?.unwrap_or(0);
         let config = &self.connect_config;
-        let ice_servers = ice::servers(&config.ice_servers, config.turn_secret.as_ref(), config.ice_servers_fn.as_ref(), request)
+        let ice_servers: Vec<RTCIceServer> = ice::servers(&config.ice_servers, config.turn_secret.as_ref(), config.ice_servers_fn.as_ref(), request)
             .await
             .into_iter()
             .map(|server| RTCIceServer { urls: server.urls, username: server.username, credential: server.credential })
             .collect();
-        let handler = Arc::new(Handler { gateway: Arc::downgrade(self), peer_id, gathered_tx, state: Arc::downgrade(&state) });
+        let answer_on = answer_on(&ice_servers);
+        let handler = Arc::new(Handler { gateway: Arc::downgrade(self), peer_id, gathered_tx, answer_on, state: Arc::downgrade(&state) });
         let setting_engine = SettingEngineBuilder::new().with_sctp_max_message_size(SctpMaxMessageSize::Bounded(MAX_MESSAGE_SIZE)).build();
         let peer_connection: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -1038,16 +1039,37 @@ impl Drop for PendingPeer {
     }
 }
 
+/// The candidate the answer waits for (then goes without waiting for gathering to complete): a relay with a TURN server,
+/// a public (server reflexive) address with only STUN, none without either (host candidates gather at once). A STUN
+/// server one interface can't reach kept gathering open until GATHER_TIMEOUT, holding every connect for 5 s.
+fn answer_on(ice_servers: &[RTCIceServer]) -> Option<RTCIceCandidateType> {
+    let has = |prefix: &str| ice_servers.iter().flat_map(|server| &server.urls).any(|url| url.to_ascii_lowercase().starts_with(prefix));
+    if has("turn") {
+        Some(RTCIceCandidateType::Relay)
+    } else if has("stun") {
+        Some(RTCIceCandidateType::Srflx)
+    } else {
+        None
+    }
+}
+
 struct Handler {
     gateway: std::sync::Weak<Gateway>,
     peer_id: u64,
     gathered_tx: mpsc::Sender<()>,
+    answer_on: Option<RTCIceCandidateType>,
     /// weak: the connection holds this handler, and a strong state here made every channel the state keeps a cycle
     state: Weak<PeerState>,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        if Some(event.candidate.typ) == self.answer_on {
+            let _ = self.gathered_tx.try_send(());
+        }
+    }
+
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
         if state == RTCIceGatheringState::Complete {
             let _ = self.gathered_tx.try_send(());
